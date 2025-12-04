@@ -57,6 +57,10 @@ public:
   GPSTrustNode(const rclcpp::NodeOptions & options)
   : Node("gps_trust_node", options)
   {
+    // Initialize libcurl globally - must be called before any curl operations
+    // and is not thread-safe, so we do it at node construction
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+
     RCLCPP_INFO(this->get_logger(), "starting %s", get_name());
 
     auto qos = rclcpp::SensorDataQoS();
@@ -185,6 +189,25 @@ private:
   std::map<param_key_t, param_state_t> params_cache_map_;
   std::mutex params_cache_mutex_;  // Mutex to protect access to the map
   std::unique_ptr<ParamCacheHelper> param_cache_helper_;
+
+  std::mutex json_data_mutex_;  // Mutex to protect access to shared JSON data
+
+  // Thread-safe helper to atomically take ownership of a shared_ptr
+  // Returns the current value and sets the member to nullptr
+  template<typename T>
+  std::shared_ptr<T> take_json(std::shared_ptr<T> & ptr)
+  {
+    std::lock_guard<std::mutex> lock(json_data_mutex_);
+    return std::exchange(ptr, nullptr);
+  }
+
+  // Thread-safe helper to atomically set a shared_ptr value
+  template<typename T>
+  void set_json(std::shared_ptr<T> & ptr, std::shared_ptr<T> value)
+  {
+    std::lock_guard<std::mutex> lock(json_data_mutex_);
+    ptr = std::move(value);
+  }
 
   std::string ntrip_client_node_;
   std::string ublox_dgnss_node_;
@@ -559,28 +582,22 @@ private:
 
     json_request["llh"] = json_from_ubx_nav_llh(msg);
 
-    RCLCPP_DEBUG(get_logger(), "sec_sig_json_.use_count(): %ld", sec_sig_json_.use_count());
-    if (sec_sig_json_.use_count() != 0) {
-      json_request["sec_sig"] = *sec_sig_json_.get();
-      sec_sig_json_.reset();
+    // Thread-safe: atomically take ownership of JSON data from other callbacks
+    // This avoids data races with concurrent writer callbacks
+    if (auto sec_sig = take_json(sec_sig_json_)) {
+      json_request["sec_sig"] = *sec_sig;
     }
 
-    RCLCPP_DEBUG(get_logger(), "nav_orb_json_.use_count(): %ld", nav_orb_json_.use_count());
-    if (nav_orb_json_.use_count() != 0) {
-      json_request["nav_orb"] = *nav_orb_json_.get();
-      nav_orb_json_.reset();
+    if (auto nav_orb = take_json(nav_orb_json_)) {
+      json_request["nav_orb"] = *nav_orb;
     }
 
-    RCLCPP_DEBUG(get_logger(), "nav_sat_json_.use_count(): %ld", nav_sat_json_.use_count());
-    if (nav_sat_json_.use_count() != 0) {
-      json_request["nav_sat"] = *nav_sat_json_.get();
-      nav_sat_json_.reset();
+    if (auto nav_sat = take_json(nav_sat_json_)) {
+      json_request["nav_sat"] = *nav_sat;
     }
 
-    RCLCPP_DEBUG(get_logger(), "rxm_rawx_json_.use_count(): %ld", rxm_rawx_json_.use_count());
-    if (rxm_rawx_json_.use_count() != 0) {
-      json_request["rxm_rawx"] = *rxm_rawx_json_.get();
-      rxm_rawx_json_.reset();
+    if (auto rxm_rawx = take_json(rxm_rawx_json_)) {
+      json_request["rxm_rawx"] = *rxm_rawx;
     }
 
     // count how many params need to be actioned
@@ -829,9 +846,13 @@ Json::Value json_from_ubx_sec_sec(const ublox_ubx_msgs::msg::UBXSecSig::SharedPt
 GPS_TRUST_NODE_LOCAL
 void ubx_sec_sig_callback(const ublox_ubx_msgs::msg::UBXSecSig::SharedPtr msg)
 {
-  sec_sig_json_ = std::make_shared<Json::Value>(json_from_ubx_sec_sec(msg));
+  // Build JSON outside the lock to minimize contention
+  auto json = std::make_shared<Json::Value>(json_from_ubx_sec_sec(msg));
 
-  RCLCPP_DEBUG(get_logger(), "sec_sig_json: %s", sec_sig_json_->toStyledString().c_str());
+  // Thread-safe assignment
+  set_json(sec_sig_json_, json);
+
+  RCLCPP_DEBUG(get_logger(), "sec_sig_json: %s", json->toStyledString().c_str());
 }
 
 GPS_TRUST_NODE_LOCAL
@@ -905,30 +926,34 @@ std::string flatten_json_array(std::string name, Json::Value array)
 GPS_TRUST_NODE_LOCAL
 void ubx_nav_orb_callback(const ublox_ubx_msgs::msg::UBXNavOrb::SharedPtr msg)
 {
-  nav_orb_json_ = std::make_shared<Json::Value>(json_from_ubx_nav_orb(msg));
+  // Build JSON outside the lock to minimize contention
+  auto json = std::make_shared<Json::Value>(json_from_ubx_nav_orb(msg));
 
-  auto json = *nav_orb_json_.get();
+  // Thread-safe assignment
+  set_json(nav_orb_json_, json);
+
+  auto json_val = *json;
 
   using std::endl;
 
   // need to format our own json response here due to the arrayas
   std::ostringstream oss;
   oss << "{" << endl;
-  oss << "\t" << std::quoted("frame_id") << " : " << json["frame_id"].toStyledString();
-  oss << "\t" << std::quoted("timestamp") << " : " << json["timestamp"].toStyledString();
-  oss << "\t" << std::quoted("itow") << " : " << json["itow"].toStyledString();
-  oss << "\t" << std::quoted("num_sv") << " : " << json["num_sv"].toStyledString();
+  oss << "\t" << std::quoted("frame_id") << " : " << json_val["frame_id"].toStyledString();
+  oss << "\t" << std::quoted("timestamp") << " : " << json_val["timestamp"].toStyledString();
+  oss << "\t" << std::quoted("itow") << " : " << json_val["itow"].toStyledString();
+  oss << "\t" << std::quoted("num_sv") << " : " << json_val["num_sv"].toStyledString();
 
-  oss << "\t" << flatten_json_array("gnss_ids", json["gnss_ids"]) << endl;
-  oss << "\t" << flatten_json_array("sv_ids", json["sv_ids"]) << endl;
-  oss << "\t" << flatten_json_array("healths", json["healths"]) << endl;
-  oss << "\t" << flatten_json_array("visibilities", json["visibilities"]) << endl;
-  oss << "\t" << flatten_json_array("eph_usabilities", json["eph_usabilities"]) << endl;
-  oss << "\t" << flatten_json_array("eph_sources", json["eph_sources"]) << endl;
-  oss << "\t" << flatten_json_array("alm_usabilities", json["alm_usabilities"]) << endl;
-  oss << "\t" << flatten_json_array("alm_sources", json["alm_sources"]) << endl;
-  oss << "\t" << flatten_json_array("ano_aop_usabilities", json["ano_aop_usabilities"]) << endl;
-  oss << "\t" << flatten_json_array("orb_types", json["orb_types"]) << endl;
+  oss << "\t" << flatten_json_array("gnss_ids", json_val["gnss_ids"]) << endl;
+  oss << "\t" << flatten_json_array("sv_ids", json_val["sv_ids"]) << endl;
+  oss << "\t" << flatten_json_array("healths", json_val["healths"]) << endl;
+  oss << "\t" << flatten_json_array("visibilities", json_val["visibilities"]) << endl;
+  oss << "\t" << flatten_json_array("eph_usabilities", json_val["eph_usabilities"]) << endl;
+  oss << "\t" << flatten_json_array("eph_sources", json_val["eph_sources"]) << endl;
+  oss << "\t" << flatten_json_array("alm_usabilities", json_val["alm_usabilities"]) << endl;
+  oss << "\t" << flatten_json_array("alm_sources", json_val["alm_sources"]) << endl;
+  oss << "\t" << flatten_json_array("ano_aop_usabilities", json_val["ano_aop_usabilities"]) << endl;
+  oss << "\t" << flatten_json_array("orb_types", json_val["orb_types"]) << endl;
 
   oss << "}" << endl;
 
@@ -1033,44 +1058,48 @@ Json::Value json_from_ubx_nav_sat(const ublox_ubx_msgs::msg::UBXNavSat::SharedPt
 GPS_TRUST_NODE_LOCAL
 void ubx_nav_sat_callback(const ublox_ubx_msgs::msg::UBXNavSat::SharedPtr msg)
 {
-  nav_sat_json_ = std::make_shared<Json::Value>(json_from_ubx_nav_sat(msg));
+  // Build JSON outside the lock to minimize contention
+  auto json = std::make_shared<Json::Value>(json_from_ubx_nav_sat(msg));
 
-  auto json = *nav_sat_json_.get();
+  // Thread-safe assignment
+  set_json(nav_sat_json_, json);
+
+  auto json_val = *json;
 
   using std::endl;
 
   // need to format our own json response here due to the arrayas
   std::ostringstream oss;
   oss << "{" << endl;
-  oss << "\t" << std::quoted("frame_id") << " : " << json["frame_id"].toStyledString();
-  oss << "\t" << std::quoted("timestamp") << " : " << json["timestamp"].toStyledString();
-  oss << "\t" << std::quoted("itow") << " : " << json["itow"].toStyledString();
-  oss << "\t" << std::quoted("num_svs") << " : " << json["num_svs"].toStyledString();
+  oss << "\t" << std::quoted("frame_id") << " : " << json_val["frame_id"].toStyledString();
+  oss << "\t" << std::quoted("timestamp") << " : " << json_val["timestamp"].toStyledString();
+  oss << "\t" << std::quoted("itow") << " : " << json_val["itow"].toStyledString();
+  oss << "\t" << std::quoted("num_svs") << " : " << json_val["num_svs"].toStyledString();
 
-  oss << "\t" << flatten_json_array("gnss_ids", json["gnss_ids"]) << endl;
-  oss << "\t" << flatten_json_array("sv_ids", json["sv_ids"]) << endl;
-  oss << "\t" << flatten_json_array("cnos", json["cnos"]) << endl;
-  oss << "\t" << flatten_json_array("elevs", json["elevs"]) << endl;
-  oss << "\t" << flatten_json_array("azims", json["azims"]) << endl;
-  oss << "\t" << flatten_json_array("pr_ress", json["azims"]) << endl;
-  oss << "\t" << flatten_json_array("quality_inds", json["quality_inds"]) << endl;
-  oss << "\t" << flatten_json_array("sv_useds", json["sv_useds"]) << endl;
-  oss << "\t" << flatten_json_array("healths", json["healths"]) << endl;
-  oss << "\t" << flatten_json_array("diff_corrs", json["diff_corrs"]) << endl;
-  oss << "\t" << flatten_json_array("smoothedes", json["smoothedes"]) << endl;
-  oss << "\t" << flatten_json_array("orbit_sources", json["orbit_sources"]) << endl;
-  oss << "\t" << flatten_json_array("eph_avails", json["eph_avails"]) << endl;
-  oss << "\t" << flatten_json_array("alm_avails", json["alm_avails"]) << endl;
-  oss << "\t" << flatten_json_array("ano_avails", json["ano_avails"]) << endl;
-  oss << "\t" << flatten_json_array("aop_avails", json["aop_avails"]) << endl;
-  oss << "\t" << flatten_json_array("sbas_corr_useds", json["sbas_corr_useds"]) << endl;
-  oss << "\t" << flatten_json_array("rtcm_corr_useds", json["rtcm_corr_useds"]) << endl;
-  oss << "\t" << flatten_json_array("slas_corr_useds", json["slas_corr_useds"]) << endl;
-  oss << "\t" << flatten_json_array("spartn_corr_useds", json["spartn_corr_useds"]) << endl;
-  oss << "\t" << flatten_json_array("pr_corr_useds", json["pr_corr_useds"]) << endl;
-  oss << "\t" << flatten_json_array("cr_corr_useds", json["cr_corr_useds"]) << endl;
-  oss << "\t" << flatten_json_array("do_corr_useds", json["do_corr_useds"]) << endl;
-  oss << "\t" << flatten_json_array("clas_corr_useds", json["clas_corr_useds"]) << endl;
+  oss << "\t" << flatten_json_array("gnss_ids", json_val["gnss_ids"]) << endl;
+  oss << "\t" << flatten_json_array("sv_ids", json_val["sv_ids"]) << endl;
+  oss << "\t" << flatten_json_array("cnos", json_val["cnos"]) << endl;
+  oss << "\t" << flatten_json_array("elevs", json_val["elevs"]) << endl;
+  oss << "\t" << flatten_json_array("azims", json_val["azims"]) << endl;
+  oss << "\t" << flatten_json_array("pr_ress", json_val["azims"]) << endl;
+  oss << "\t" << flatten_json_array("quality_inds", json_val["quality_inds"]) << endl;
+  oss << "\t" << flatten_json_array("sv_useds", json_val["sv_useds"]) << endl;
+  oss << "\t" << flatten_json_array("healths", json_val["healths"]) << endl;
+  oss << "\t" << flatten_json_array("diff_corrs", json_val["diff_corrs"]) << endl;
+  oss << "\t" << flatten_json_array("smoothedes", json_val["smoothedes"]) << endl;
+  oss << "\t" << flatten_json_array("orbit_sources", json_val["orbit_sources"]) << endl;
+  oss << "\t" << flatten_json_array("eph_avails", json_val["eph_avails"]) << endl;
+  oss << "\t" << flatten_json_array("alm_avails", json_val["alm_avails"]) << endl;
+  oss << "\t" << flatten_json_array("ano_avails", json_val["ano_avails"]) << endl;
+  oss << "\t" << flatten_json_array("aop_avails", json_val["aop_avails"]) << endl;
+  oss << "\t" << flatten_json_array("sbas_corr_useds", json_val["sbas_corr_useds"]) << endl;
+  oss << "\t" << flatten_json_array("rtcm_corr_useds", json_val["rtcm_corr_useds"]) << endl;
+  oss << "\t" << flatten_json_array("slas_corr_useds", json_val["slas_corr_useds"]) << endl;
+  oss << "\t" << flatten_json_array("spartn_corr_useds", json_val["spartn_corr_useds"]) << endl;
+  oss << "\t" << flatten_json_array("pr_corr_useds", json_val["pr_corr_useds"]) << endl;
+  oss << "\t" << flatten_json_array("cr_corr_useds", json_val["cr_corr_useds"]) << endl;
+  oss << "\t" << flatten_json_array("do_corr_useds", json_val["do_corr_useds"]) << endl;
+  oss << "\t" << flatten_json_array("clas_corr_useds", json_val["clas_corr_useds"]) << endl;
 
   oss << "}" << endl;
 
@@ -1161,40 +1190,44 @@ Json::Value json_from_ubx_rxm_rawx(const ublox_ubx_msgs::msg::UBXRxmRawx::Shared
 GPS_TRUST_NODE_LOCAL
 void ubx_rxm_rawx_callback(const ublox_ubx_msgs::msg::UBXRxmRawx::SharedPtr msg)
 {
-  rxm_rawx_json_ = std::make_shared<Json::Value>(json_from_ubx_rxm_rawx(msg));
+  // Build JSON outside the lock to minimize contention
+  auto json = std::make_shared<Json::Value>(json_from_ubx_rxm_rawx(msg));
 
-  auto json = *rxm_rawx_json_.get();
+  // Thread-safe assignment
+  set_json(rxm_rawx_json_, json);
+
+  auto json_val = *json;
 
   using std::endl;
 
   // need to format our own json response here due to the arrayas
   std::ostringstream oss;
   oss << "{" << endl;
-  oss << "\t" << std::quoted("frame_id") << " : " << json["frame_id"].toStyledString();
-  oss << "\t" << std::quoted("timestamp") << " : " << json["timestamp"].toStyledString();
-  oss << "\t" << std::quoted("rcv_tow") << " : " << json["rcv_tow"].toStyledString();
-  oss << "\t" << std::quoted("week") << " : " << json["week"].toStyledString();
-  oss << "\t" << std::quoted("leap_s") << " : " << json["leap_s"].toStyledString();
-  oss << "\t" << std::quoted("num_meas") << " : " << json["num_meas"].toStyledString();
-  oss << "\t" << std::quoted("rec_stat") << " : " << json["rec_stat"].toStyledString();
-  oss << "\t" << std::quoted("version") << " : " << json["version"].toStyledString();
+  oss << "\t" << std::quoted("frame_id") << " : " << json_val["frame_id"].toStyledString();
+  oss << "\t" << std::quoted("timestamp") << " : " << json_val["timestamp"].toStyledString();
+  oss << "\t" << std::quoted("rcv_tow") << " : " << json_val["rcv_tow"].toStyledString();
+  oss << "\t" << std::quoted("week") << " : " << json_val["week"].toStyledString();
+  oss << "\t" << std::quoted("leap_s") << " : " << json_val["leap_s"].toStyledString();
+  oss << "\t" << std::quoted("num_meas") << " : " << json_val["num_meas"].toStyledString();
+  oss << "\t" << std::quoted("rec_stat") << " : " << json_val["rec_stat"].toStyledString();
+  oss << "\t" << std::quoted("version") << " : " << json_val["version"].toStyledString();
 
-  oss << "\t" << flatten_json_array("pr_mess", json["pr_mess"]) << endl;
-  oss << "\t" << flatten_json_array("cp_mess", json["cp_mess"]) << endl;
-  oss << "\t" << flatten_json_array("do_mess", json["do_mess"]) << endl;
-  oss << "\t" << flatten_json_array("gnss_ids", json["gnss_ids"]) << endl;
-  oss << "\t" << flatten_json_array("sv_ids", json["sv_ids"]) << endl;
-  oss << "\t" << flatten_json_array("sig_ids", json["sig_ids"]) << endl;
-  oss << "\t" << flatten_json_array("freq_ids", json["freq_ids"]) << endl;
-  oss << "\t" << flatten_json_array("locktimes", json["locktimes"]) << endl;
-  oss << "\t" << flatten_json_array("c_nos", json["c_nos"]) << endl;
-  oss << "\t" << flatten_json_array("pr_stdevs", json["pr_stdevs"]) << endl;
-  oss << "\t" << flatten_json_array("cp_stdevs", json["cp_stdevs"]) << endl;
-  oss << "\t" << flatten_json_array("do_stdevs", json["do_stdevs"]) << endl;
-  oss << "\t" << flatten_json_array("pr_valids", json["pr_valids"]) << endl;
-  oss << "\t" << flatten_json_array("cp_valids", json["cp_valids"]) << endl;
-  oss << "\t" << flatten_json_array("half_cycs", json["half_cycs"]) << endl;
-  oss << "\t" << flatten_json_array("sub_half_cycs", json["sub_half_cycs"]) << endl;
+  oss << "\t" << flatten_json_array("pr_mess", json_val["pr_mess"]) << endl;
+  oss << "\t" << flatten_json_array("cp_mess", json_val["cp_mess"]) << endl;
+  oss << "\t" << flatten_json_array("do_mess", json_val["do_mess"]) << endl;
+  oss << "\t" << flatten_json_array("gnss_ids", json_val["gnss_ids"]) << endl;
+  oss << "\t" << flatten_json_array("sv_ids", json_val["sv_ids"]) << endl;
+  oss << "\t" << flatten_json_array("sig_ids", json_val["sig_ids"]) << endl;
+  oss << "\t" << flatten_json_array("freq_ids", json_val["freq_ids"]) << endl;
+  oss << "\t" << flatten_json_array("locktimes", json_val["locktimes"]) << endl;
+  oss << "\t" << flatten_json_array("c_nos", json_val["c_nos"]) << endl;
+  oss << "\t" << flatten_json_array("pr_stdevs", json_val["pr_stdevs"]) << endl;
+  oss << "\t" << flatten_json_array("cp_stdevs", json_val["cp_stdevs"]) << endl;
+  oss << "\t" << flatten_json_array("do_stdevs", json_val["do_stdevs"]) << endl;
+  oss << "\t" << flatten_json_array("pr_valids", json_val["pr_valids"]) << endl;
+  oss << "\t" << flatten_json_array("cp_valids", json_val["cp_valids"]) << endl;
+  oss << "\t" << flatten_json_array("half_cycs", json_val["half_cycs"]) << endl;
+  oss << "\t" << flatten_json_array("sub_half_cycs", json_val["sub_half_cycs"]) << endl;
 
   oss << "}" << endl;
 
@@ -1331,7 +1364,9 @@ Json::Value callAPI(Json::Value & json_request, bool use_gzip_encoding)
       RCLCPP_ERROR(get_logger(), "curl_easy_perform() failed: %s", curl_easy_strerror(res));
     }
 
+    // Clean up curl resources - order matters: cleanup handle first, then free headers
     curl_easy_cleanup(curl);
+    curl_slist_free_all(headers);
 
     if (readBuffer.empty()) {
       RCLCPP_WARN(get_logger(), "curl readBuffer: '%s'", readBuffer.c_str());

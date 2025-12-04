@@ -1,0 +1,154 @@
+diff --git a/gps_trust_node/src/gps_trust_node.cpp b/gps_trust_node/src/gps_trust_node.cpp
+index 60528b8..67cb95a 100644
+--- a/gps_trust_node/src/gps_trust_node.cpp
++++ b/gps_trust_node/src/gps_trust_node.cpp
+@@ -57,6 +57,10 @@ public:
+   GPSTrustNode(const rclcpp::NodeOptions & options)
+   : Node("gps_trust_node", options)
+   {
++    // Initialize libcurl globally - must be called before any curl operations
++    // and is not thread-safe, so we do it at node construction
++    curl_global_init(CURL_GLOBAL_DEFAULT);
++
+     RCLCPP_INFO(this->get_logger(), "starting %s", get_name());
+ 
+     auto qos = rclcpp::SensorDataQoS();
+@@ -186,6 +190,25 @@ private:
+   std::mutex params_cache_mutex_;  // Mutex to protect access to the map
+   std::unique_ptr<ParamCacheHelper> param_cache_helper_;
+ 
++  std::mutex json_data_mutex_;  // Mutex to protect access to shared JSON data
++
++  // Thread-safe helper to atomically take ownership of a shared_ptr
++  // Returns the current value and sets the member to nullptr
++  template<typename T>
++  std::shared_ptr<T> take_json(std::shared_ptr<T> & ptr)
++  {
++    std::lock_guard<std::mutex> lock(json_data_mutex_);
++    return std::exchange(ptr, nullptr);
++  }
++
++  // Thread-safe helper to atomically set a shared_ptr value
++  template<typename T>
++  void set_json(std::shared_ptr<T> & ptr, std::shared_ptr<T> value)
++  {
++    std::lock_guard<std::mutex> lock(json_data_mutex_);
++    ptr = std::move(value);
++  }
++
+   std::string ntrip_client_node_;
+   std::string ublox_dgnss_node_;
+ 
+@@ -559,28 +582,22 @@ private:
+ 
+     json_request["llh"] = json_from_ubx_nav_llh(msg);
+ 
+-    RCLCPP_DEBUG(get_logger(), "sec_sig_json_.use_count(): %ld", sec_sig_json_.use_count());
+-    if (sec_sig_json_.use_count() != 0) {
+-      json_request["sec_sig"] = *sec_sig_json_.get();
+-      sec_sig_json_.reset();
++    // Thread-safe: atomically take ownership of JSON data from other callbacks
++    // This avoids data races with concurrent writer callbacks
++    if (auto sec_sig = take_json(sec_sig_json_)) {
++      json_request["sec_sig"] = *sec_sig;
+     }
+ 
+-    RCLCPP_DEBUG(get_logger(), "nav_orb_json_.use_count(): %ld", nav_orb_json_.use_count());
+-    if (nav_orb_json_.use_count() != 0) {
+-      json_request["nav_orb"] = *nav_orb_json_.get();
+-      nav_orb_json_.reset();
++    if (auto nav_orb = take_json(nav_orb_json_)) {
++      json_request["nav_orb"] = *nav_orb;
+     }
+ 
+-    RCLCPP_DEBUG(get_logger(), "nav_sat_json_.use_count(): %ld", nav_sat_json_.use_count());
+-    if (nav_sat_json_.use_count() != 0) {
+-      json_request["nav_sat"] = *nav_sat_json_.get();
+-      nav_sat_json_.reset();
++    if (auto nav_sat = take_json(nav_sat_json_)) {
++      json_request["nav_sat"] = *nav_sat;
+     }
+ 
+-    RCLCPP_DEBUG(get_logger(), "rxm_rawx_json_.use_count(): %ld", rxm_rawx_json_.use_count());
+-    if (rxm_rawx_json_.use_count() != 0) {
+-      json_request["rxm_rawx"] = *rxm_rawx_json_.get();
+-      rxm_rawx_json_.reset();
++    if (auto rxm_rawx = take_json(rxm_rawx_json_)) {
++      json_request["rxm_rawx"] = *rxm_rawx;
+     }
+ 
+     // count how many params need to be actioned
+@@ -829,9 +846,13 @@ Json::Value json_from_ubx_sec_sec(const ublox_ubx_msgs::msg::UBXSecSig::SharedPt
+ GPS_TRUST_NODE_LOCAL
+ void ubx_sec_sig_callback(const ublox_ubx_msgs::msg::UBXSecSig::SharedPtr msg)
+ {
+-  sec_sig_json_ = std::make_shared<Json::Value>(json_from_ubx_sec_sec(msg));
++  // Build JSON outside the lock to minimize contention
++  auto json = std::make_shared<Json::Value>(json_from_ubx_sec_sec(msg));
++
++  // Thread-safe assignment
++  set_json(sec_sig_json_, json);
+ 
+-  RCLCPP_DEBUG(get_logger(), "sec_sig_json: %s", sec_sig_json_->toStyledString().c_str());
++  RCLCPP_DEBUG(get_logger(), "sec_sig_json: %s", json->toStyledString().c_str());
+ }
+ 
+ GPS_TRUST_NODE_LOCAL
+@@ -905,9 +926,13 @@ std::string flatten_json_array(std::string name, Json::Value array)
+ GPS_TRUST_NODE_LOCAL
+ void ubx_nav_orb_callback(const ublox_ubx_msgs::msg::UBXNavOrb::SharedPtr msg)
+ {
+-  nav_orb_json_ = std::make_shared<Json::Value>(json_from_ubx_nav_orb(msg));
++  // Build JSON outside the lock to minimize contention
++  auto json = std::make_shared<Json::Value>(json_from_ubx_nav_orb(msg));
+ 
+-  auto json = *nav_orb_json_.get();
++  // Thread-safe assignment
++  set_json(nav_orb_json_, json);
++
++  auto json_val = *json;
+ 
+   using std::endl;
+ 
+@@ -1033,9 +1058,13 @@ Json::Value json_from_ubx_nav_sat(const ublox_ubx_msgs::msg::UBXNavSat::SharedPt
+ GPS_TRUST_NODE_LOCAL
+ void ubx_nav_sat_callback(const ublox_ubx_msgs::msg::UBXNavSat::SharedPtr msg)
+ {
+-  nav_sat_json_ = std::make_shared<Json::Value>(json_from_ubx_nav_sat(msg));
++  // Build JSON outside the lock to minimize contention
++  auto json = std::make_shared<Json::Value>(json_from_ubx_nav_sat(msg));
++
++  // Thread-safe assignment
++  set_json(nav_sat_json_, json);
+ 
+-  auto json = *nav_sat_json_.get();
++  auto json_val = *json;
+ 
+   using std::endl;
+ 
+@@ -1161,9 +1190,13 @@ Json::Value json_from_ubx_rxm_rawx(const ublox_ubx_msgs::msg::UBXRxmRawx::Shared
+ GPS_TRUST_NODE_LOCAL
+ void ubx_rxm_rawx_callback(const ublox_ubx_msgs::msg::UBXRxmRawx::SharedPtr msg)
+ {
+-  rxm_rawx_json_ = std::make_shared<Json::Value>(json_from_ubx_rxm_rawx(msg));
++  // Build JSON outside the lock to minimize contention
++  auto json = std::make_shared<Json::Value>(json_from_ubx_rxm_rawx(msg));
++
++  // Thread-safe assignment
++  set_json(rxm_rawx_json_, json);
+ 
+-  auto json = *rxm_rawx_json_.get();
++  auto json_val = *json;
+ 
+   using std::endl;
+ 
+@@ -1331,7 +1364,9 @@ Json::Value callAPI(Json::Value & json_request, bool use_gzip_encoding)
+       RCLCPP_ERROR(get_logger(), "curl_easy_perform() failed: %s", curl_easy_strerror(res));
+     }
+ 
++    // Clean up curl resources - order matters: cleanup handle first, then free headers
+     curl_easy_cleanup(curl);
++    curl_slist_free_all(headers);
+ 
+     if (readBuffer.empty()) {
+       RCLCPP_WARN(get_logger(), "curl readBuffer: '%s'", readBuffer.c_str());
